@@ -1,54 +1,114 @@
+from datetime import datetime
 from fastapi import FastAPI, Depends, HTTPException
-from fastapi.security import OAuth2PasswordBearer
-from jose import jwt, JWTError
-from datetime import datetime, timedelta
+from sqlalchemy.orm import Session
+from app.models import Base, Task
+from app.database import SessionLocal, engine
+from pydantic import BaseModel
+from fastapi.middleware.cors import CORSMiddleware
+import threading
+import time
+
+Base.metadata.create_all(bind=engine)
 
 app = FastAPI()
-oauth2_scheme = OAuth2PasswordBearer(tokenUrl="login")
 
-SECRET_KEY = "change_me"
-ALGORITHM = "HS256"
+# CORS pour permettre au frontend d’appeler l’API
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 
-fake_user = {
-    "username": "admin",
-    "password": "admin"
-}
-
-tasks = []
-
-def create_token(username: str):
-    payload = {
-        "sub": username,
-        "exp": datetime.utcnow() + timedelta(hours=1)
-    }
-    return jwt.encode(payload, SECRET_KEY, algorithm=ALGORITHM)
-
-def get_current_user(token: str = Depends(oauth2_scheme)):
+def get_db():
+    db = SessionLocal()
     try:
-        payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
-        return payload["sub"]
-    except JWTError:
-        raise HTTPException(status_code=401, detail="Invalid token")
+        yield db
+    finally:
+        db.close()
 
-@app.post("/login")
-def login(username: str, password: str):
-    if username == fake_user["username"] and password == fake_user["password"]:
-        return {"access_token": create_token(username), "token_type": "bearer"}
-    raise HTTPException(status_code=401, detail="Bad credentials")
+# ---------- Pydantic models ----------
 
-@app.get("/tasks")
-def get_tasks(user: str = Depends(get_current_user)):
-    return tasks
+class TaskCreate(BaseModel):
+    title: str
+    description: str = ""
+    owner: str
+
+class TaskUpdate(BaseModel):
+    title: str | None = None
+    description: str | None = None
+
+# ---------- API ----------
 
 @app.post("/tasks")
-def add_task(task: dict, user: str = Depends(get_current_user)):
-    tasks.append(task)
-    return {"message": "Task added"}
+def create_task(task: TaskCreate, db: Session = Depends(get_db)):
+    new_task = Task(
+        title=task.title,
+        description=task.description,
+        owner=task.owner,
+        created_at=datetime.utcnow()
+    )
+    db.add(new_task)
+    db.commit()
+    db.refresh(new_task)
+    return new_task
 
-@app.delete("/tasks/{index}")
-def delete_task(index: int, user: str = Depends(get_current_user)):
-    try:
-        tasks.pop(index)
-        return {"message": "Task deleted"}
-    except:
+
+@app.get("/tasks")
+def get_tasks(owner: str, db: Session = Depends(get_db)):
+    return (
+        db.query(Task)
+        .filter(Task.owner == owner)
+        .order_by(Task.created_at.desc())
+        .all()
+    )
+
+
+@app.put("/tasks/{task_id}")
+def update_task(task_id: int, task: TaskUpdate, db: Session = Depends(get_db)):
+    db_task = db.query(Task).filter(Task.id == task_id).first()
+    if not db_task:
         raise HTTPException(status_code=404, detail="Task not found")
+
+    if task.title is not None:
+        db_task.title = task.title
+    if task.description is not None:
+        db_task.description = task.description
+
+    db.commit()
+    return db_task
+
+
+@app.delete("/tasks/{task_id}")
+def delete_task(task_id: int, db: Session = Depends(get_db)):
+    db_task = db.query(Task).filter(Task.id == task_id).first()
+    if not db_task:
+        raise HTTPException(status_code=404, detail="Task not found")
+
+    db.delete(db_task)
+    db.commit()
+    return {"message": "Deleted"}
+
+# ---------- Notifications ----------
+
+def reminder_loop():
+    while True:
+        db = SessionLocal()
+        try:
+            now = datetime.utcnow()
+            tasks = db.query(Task).all()
+            for t in tasks:
+                if t.due_date and t.due_date < now:
+                    print(f"[REMINDER] Task '{t.title}' (owner: {t.owner}) is overdue!")
+        except Exception as e:
+            print(f"[REMINDER ERROR] {e}")
+        finally:
+            db.close()
+        time.sleep(60)
+
+
+@app.on_event("startup")
+def start_reminder():
+    thread = threading.Thread(target=reminder_loop, daemon=True)
+    thread.start()

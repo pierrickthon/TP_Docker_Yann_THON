@@ -1,7 +1,19 @@
 
 services:
+  db:
+    image: postgres:15-alpine
+    environment:
+      POSTGRES_USER: securetodo
+      POSTGRES_PASSWORD: securepass
+      POSTGRES_DB: securetodo
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+
   backend:
     build: ./backend
+    env_file: .env
+    depends_on:
+      - db
     ports:
       - "8000:8000"
 
@@ -9,3 +21,6 @@ services:
     build: ./frontend
     ports:
       - "8080:80"
+
+volumes:
+  pgdata:
